@@ -9399,15 +9399,49 @@ end
 -- Gui.BarRow.Bar.NumberLabel ("m:ss" or "Ns"), position from Puffball Stem.
 local PUFF_RARITY_RANK = {Common = 1, Rare = 2, Epic = 3, Legendary = 4, Mythic = 5}
 
-function Runtime.FindPuffshroom(minRarity)
+-- PERF: atlas dùng cache event-driven (tracked.puffshrooms nạp bằng ChildAdded/
+-- ChildRemoved trên workspace.Happenings.Puffshrooms) thay vì GetChildren() mỗi
+-- lần tìm. Scanner gọi FindPuffshroom ~4Hz kể cả lúc KHÔNG có puff: polling
+-- GetChildren + FindFirstChild("Happenings") mỗi nhịp đốt CPU vô ích trên cloud
+-- phone. Cache rỗng -> next() = nil trả ngay, zero traversal. Connection đi qua
+-- connect() nên pruneConnections() dọn khi folder chết; self-prune Parent = nil
+-- phòng ChildRemoved trượt (burst giữa vòng farm).
+local trackedPuffshrooms = {}
+local puffTrackingFolder = nil
+local function ensurePuffTracking()
     local happenings = workspace:FindFirstChild("Happenings")
     local folder = happenings and happenings:FindFirstChild("Puffshrooms")
-    if not folder then return nil end
+    if not folder then
+        if puffTrackingFolder then
+            trackedPuffshrooms = {}
+            puffTrackingFolder = nil
+        end
+        return nil
+    end
+    if puffTrackingFolder == folder then return folder end
+    puffTrackingFolder = folder
+    trackedPuffshrooms = {}
+    for _, puff in ipairs(folder:GetChildren()) do trackedPuffshrooms[puff] = true end
+    connect(folder.ChildAdded, function(puff)
+        if puffTrackingFolder == folder then trackedPuffshrooms[puff] = true end
+    end)
+    connect(folder.ChildRemoved, function(puff)
+        if puffTrackingFolder == folder then trackedPuffshrooms[puff] = nil end
+    end)
+    return folder
+end
+
+function Runtime.FindPuffshroom(minRarity)
+    if not ensurePuffTracking() or next(trackedPuffshrooms) == nil then return nil end
     local _, _, root = getCharacter(1)
     local minRank = PUFF_RARITY_RANK[minRarity or "Common"] or 1
     local crabLive, mondoLive = nil, nil
     local best = nil
-    for _, puff in ipairs(folder:GetChildren()) do
+    for puff in pairs(trackedPuffshrooms) do
+        if puff.Parent == nil then
+            trackedPuffshrooms[puff] = nil
+            continue
+        end
         local top = puff:FindFirstChild("Puffball Top")
         local stem = puff:FindFirstChild("Puffball Stem")
         local attachment = top and top:FindFirstChild("Attachment")
@@ -9434,7 +9468,12 @@ function Runtime.FindPuffshroom(minRarity)
             end
             local position = objectPosition(stem)
             local field = position and flowerFieldAtPosition(position, 8)
-            if rank >= minRank and remaining >= 10 and position and field then
+            -- Atlas self-prune: puff sắp nổ (<10s) bỏ khỏi cache luôn, khỏi parse lại.
+            if remaining < 10 then
+                trackedPuffshrooms[puff] = nil
+                continue
+            end
+            if rank >= minRank and position and field then
                 -- Atlas skips: Coconut Field while the crab is alive, Mountain
                 -- Top while the Mondo Chick is alive (fight owns the field).
                 if field.Name == "Coconut Field" then
@@ -10151,9 +10190,12 @@ function MaterialSystem.FarmSource(action, entry)
         or material == "Neonberry" or material == "Bitterberry")
         and MaterialSystem.FarmSprout() then return true end
     if MaterialSystem.PuffMaterials[material] then
-        -- Honeysuckle/Wax chỉ kiếm từ puffshroom: có puff thì canh farm, không
-        -- thì nhường cho việc khác (scanner vẫn canh puff, earmark tự hết hạn 120s).
-        if Config.AutoFarmPuffshrooms and Runtime.FarmPuffshroom() then return true end
+        -- Honeysuckle/Wax chỉ kiếm từ puffshroom. Scanner đã canh PuffshroomPending
+        -- (~0.25s/lần); KHÔNG có puff thì đừng gọi FarmPuffshroom -> nó quét
+        -- FindPuffshroom thừa mỗi vòng main loop (lag đúng lúc farm Honeysuckle).
+        -- Có puff (pending truthy) mới farm; không thì nhường cho việc khác.
+        if Config.AutoFarmPuffshrooms and Runtime.PuffshroomPending
+            and Runtime.FarmPuffshroom() then return true end
         return false
     end
     if material == "MoonCharm" and farmFlowerEffect() then return true end
@@ -16548,6 +16590,7 @@ end
 -- Main state machine ----------------------------------------------------------
 task.spawn(function()
     while Runtime.Running do
+        local iterStart = os.clock()
         local ok, err = xpcall(function()
             if not Config.Enabled then
                 setStatus("Paused", "Set Enabled=true in config")
@@ -16648,6 +16691,14 @@ task.spawn(function()
             setStatus("Self recovery", Runtime.LastError)
             if not Runtime.MeteorHandling then cancelMovement() end
             task.wait(1)
+        else
+            -- Floor nhịp vòng: nhiều nhánh return sớm KHÔNG yield (hết puff,
+            -- farmStep field locked, questWork hết việc...). Không có wait cuối
+            -- vòng -> main loop quay full-CPU, mỗi vòng Stats + setStatus +
+            -- pollenRatio = lag đúng lúc farm Honeysuckle. Đảm bảo mỗi vòng
+            -- >= 0.1s; vòng đã làm việc thật (>= 0.1s) thì không chờ thêm.
+            local elapsed = os.clock() - iterStart
+            if elapsed < 0.1 then task.wait(0.1 - elapsed) end
         end
     end
 end)
