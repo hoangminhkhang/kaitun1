@@ -8404,10 +8404,15 @@ function MaterialSystem.FindSprout()
             end
         end
     end
-    if #candidates == 0 and particles then
-        -- Fallback inline-filter: GetDescendants van phai duyet (khong nen
-        -- table trung gian hang loat node — Particles co the phinh to trong
-        -- effects), chi candidate dung ten "Sprout*" moi vao bang.
+    if #candidates == 0 and particles and os.clock() >= (Runtime.NextSproutDeepScanAt or 0) then
+        -- PERF: GetDescendants duyệt TOÀN BỘ Particles — folder này phình to vì
+        -- spore puff khi farm Honeysuckle + sprinkler + effects. Scanner gọi
+        -- FindSprout mỗi 0.25s và lúc KHÔNG có sprout (đa số thời gian) fallback
+        -- này chạy MỖI tick -> deep traversal 4Hz = lag lũy tiến đúng khúc
+        -- Honeysuckle. Direct Folder2/Sprouts ở trên vẫn mỗi tick (rẻ, là đường
+        -- detect chính); deep scan chỉ 2s/lần, nhịn 4s khi FpsLow để trả CPU
+        -- cho renderer. Sprout sống lâu nên trễ 2s không mất gì.
+        Runtime.NextSproutDeepScanAt = os.clock() + (Runtime.FpsLow and 4 or 2)
         for _, object in ipairs(particles:GetDescendants()) do
             local n = object.Name
             if n == "Sprout" or string.sub(n, 1, 6) == "Sprout" then
